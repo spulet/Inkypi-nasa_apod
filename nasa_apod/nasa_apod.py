@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta
 import requests
 import logging
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 from plugins.base_plugin.base_plugin import BasePlugin
 
 DEFAULT_SIZE = (800, 480)
@@ -33,6 +33,13 @@ SAFE_AREA = {"top": 20, "bottom": 8, "left": 63, "right": 35}
 
 # Caption text size relative to the default banner (1.0 = original size).
 CAPTION_SCALE = 0.85
+
+# "fill" mode crops to the most interesting part of the picture (detail,
+# colour, brightness) instead of always the centre. False = centre crop.
+SMART_CROP = True
+# Only move away from the centre when the chosen crop is at least this much
+# more interesting, so balanced pictures stay centred.
+SMART_CROP_MIN_GAIN = 1.10
 RANDOM_DAYS_BACK = 365   # "random from the past year"
 
 FONT_CANDIDATES = [
@@ -295,15 +302,83 @@ class NasaApod(BasePlugin):
 
     # ---------- image fitting ----------
     def _fit_image(self, img, target_w, target_h):
-        """Scale to cover the display, then center-crop."""
+        """Scale to cover the display, then crop: to the picture's focal point
+        when SMART_CROP is on, else to the centre."""
         img_w, img_h = img.size
         ratio = max(target_w / img_w, target_h / img_h)
         new_w = max(target_w, int(round(img_w * ratio)))
         new_h = max(target_h, int(round(img_h * ratio)))
-        img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
         left = (new_w - target_w) // 2
         top = (new_h - target_h) // 2
+        if SMART_CROP and (new_w > target_w or new_h > target_h):
+            try:
+                left, top = self._focus_crop(img, new_w, new_h, target_w, target_h)
+            except Exception as e:
+                logger.warning("Smart crop failed, using centre crop: %s", e)
+        img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
         return img.crop((left, top, left + target_w, top + target_h))
+
+    @staticmethod
+    def _interest_map(img):
+        """Small greyscale map of where the picture is 'interesting': fine
+        detail (edges), saturated colour and brightness, blurred so that a
+        nebula or galaxy outweighs scattered single stars."""
+        small = img.convert("RGB")
+        small.thumbnail((160, 160))
+        gray = small.convert("L")
+        _h, sat, val = small.convert("HSV").split()
+        edges = gray.filter(ImageFilter.FIND_EDGES).point(lambda v: int(v * 0.45))
+        colour = ImageChops.multiply(sat, val).point(lambda v: int(v * 0.35))
+        bright = val.point(lambda v: int(v * 0.20))
+        interest = ImageChops.add(ImageChops.add(edges, colour), bright)
+        return interest.filter(ImageFilter.GaussianBlur(3))
+
+    def _focus_crop(self, img, new_w, new_h, target_w, target_h):
+        """(left, top) of the crop window, in resized-image pixels, that holds
+        the most interest. Only one axis has room to move."""
+        interest = self._interest_map(img)
+        sw, sh = interest.size
+        px = interest.load()
+        vertical = new_h > target_h
+        if vertical:
+            profile = [sum(px[x, y] for x in range(sw)) for y in range(sh)]
+            length = max(1, round(sh * target_h / new_h))
+            slack_px = new_h - target_h
+        else:
+            profile = [sum(px[x, y] for y in range(sh)) for x in range(sw)]
+            length = max(1, round(sw * target_w / new_w))
+            slack_px = new_w - target_w
+        n = len(profile)
+        if length >= n:
+            return (new_w - target_w) // 2, (new_h - target_h) // 2
+
+        # Weight positions inside the window: the caption band covers the
+        # bottom ~12% of the screen, so a subject there counts for less.
+        weights = [1.0] * length
+        if vertical:
+            for i in range(int(length * 0.88), length):
+                weights[i] = 0.4
+
+        def score(off):
+            return sum(profile[off + i] * weights[i] for i in range(length))
+
+        centre = (n - length) // 2
+        best_off, best = centre, score(centre)
+        for off in range(0, n - length + 1):
+            sc = score(off)
+            if sc > best:
+                best_off, best = off, sc
+        if best < score(centre) * SMART_CROP_MIN_GAIN:
+            best_off = centre        # not clearly better: keep it centred
+
+        shift = round(best_off / max(1, n - length) * slack_px)
+        shift = max(0, min(slack_px, shift))
+        if best_off != centre:
+            logger.info("Smart crop: shifted %s to %d%% (centre is 50%%)",
+                        "down" if vertical else "right", round(100 * shift / max(1, slack_px)))
+        if vertical:
+            return (new_w - target_w) // 2, shift
+        return shift, (new_h - target_h) // 2
 
     def _fit_image_letterbox(self, img, target_w, target_h):
         """Scale to fit entirely inside the display, padding with black."""
