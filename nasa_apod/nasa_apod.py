@@ -12,8 +12,12 @@ from plugins.base_plugin.base_plugin import BasePlugin
 
 DEFAULT_SIZE = (800, 480)
 MIN_IMAGE_SIDE = 640  # smaller than this should be a video thumbnail
+# Wording that clearly refers to a video. Kept narrow on purpose: generic
+# phrases like "watch the" or "time-lapse" also describe ordinary photos
+# ("people gather to watch the Moon", "a time-lapse image of star trails").
 VIDEO_HINTS = re.compile(
-    r"\b(featured video|this video|the video|video shows|time-?lapse|animation shows|watch the)\b",
+    r"\b(featured video|this video|the (?:featured |above |following )?video (?:shows|follows|was|captures|depicts)"
+    r"|video shows|time-?lapse video|this (?:animation|movie)|animation shows|watch the video)\b",
     re.IGNORECASE,
 )
 logger = logging.getLogger(__name__)
