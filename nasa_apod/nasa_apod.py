@@ -1,6 +1,8 @@
 # nasa_apod/nasa_apod.py
 import html
 import io
+import os
+import struct
 import random
 import re
 from datetime import date, datetime, timedelta
@@ -40,6 +42,18 @@ SMART_CROP = True
 # Only move away from the centre when the chosen crop is at least this much
 # more interesting, so balanced pictures stay centred.
 SMART_CROP_MIN_GAIN = 1.10
+# Only detail that stands out from the picture's background counts: the
+# interest level this percentile of the picture reaches is treated as
+# background and subtracted. Busy texture all over (lunar soil, rock fields)
+# then cancels out and the picture stays centred. 0 = count everything.
+SMART_CROP_BACKGROUND_PCT = 60
+# Keep faces in frame: when a face is found, the crop puts it about a third
+# of the way down the screen. Uses the small pico face finder (facefinder
+# file next to this one, MIT licence) and numpy; skipped if either is missing.
+SMART_CROP_FACES = True
+FACE_MIN_SCORE = 20.0    # real faces score well above this; texture scores < 10
+FACE_SCAN_SIZE = 180     # faces are looked for on a copy this many pixels across
+FACE_POSITION = 0.38     # face centre this far down (or across) the screen
 RANDOM_DAYS_BACK = 365   # "random from the past year"
 
 FONT_CANDIDATES = [
@@ -47,6 +61,90 @@ FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "Arial.ttf",
 ]
+
+
+
+# ---------- face finder ----------
+# Runner for the pico "facefinder" cascade by Nenad Markus
+# (https://github.com/nenadmarkus/pico, MIT licence, see LICENSE-pico).
+_FACE_CASCADE = None
+
+
+def _load_face_cascade():
+    global _FACE_CASCADE
+    if _FACE_CASCADE is None:
+        import numpy as np
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "facefinder")
+        with open(path, "rb") as f:
+            b = f.read()
+        pos = 8
+        tdepth, ntrees = struct.unpack_from("<ii", b, pos)
+        pos += 8
+        n = 2 ** tdepth
+        codes, luts, thresholds = [], [], []
+        for _ in range(ntrees):
+            c = np.zeros(4 * n, np.int32)
+            c[4:] = np.frombuffer(b, np.int8, 4 * (n - 1), pos)
+            pos += 4 * (n - 1)
+            codes.append(c)
+            luts.append(np.frombuffer(b, "<f4", n, pos))
+            pos += 4 * n
+            thresholds.append(struct.unpack_from("<f", b, pos)[0])
+            pos += 4
+        _FACE_CASCADE = (tdepth, np.array(codes), np.array(luts), np.array(thresholds))
+    return _FACE_CASCADE
+
+
+def find_faces(img, min_score=FACE_MIN_SCORE, scan=FACE_SCAN_SIZE):
+    """Faces in a PIL image as (centre_x, centre_y, size) fractions of the
+    picture. Only faces at least ~13% of the picture's short side count."""
+    import numpy as np
+    tdepth, codes, luts, thresholds = _load_face_cascade()
+    n = 2 ** tdepth
+    gray = img.convert("L")
+    gray.thumbnail((scan, scan))
+    px = np.asarray(gray, np.int32)
+    H, W = px.shape
+    flat = px.ravel()
+    last = len(flat) - 1
+    hits = []
+    size = 24
+    while size <= min(H, W):
+        step = max(1, int(0.1 * size))
+        half = size // 2
+        rr, cc = np.meshgrid(np.arange(half + 1, H - half, step),
+                             np.arange(half + 1, W - half, step), indexing="ij")
+        r, c = rr.ravel() * 256, cc.ravel() * 256
+        score = np.zeros(len(r), np.float32)
+        for t in range(len(thresholds)):
+            if not len(r):
+                break
+            idx = np.ones(len(r), np.int32)
+            code = codes[t]
+            for _ in range(tdepth):
+                k = 4 * idx
+                p1 = ((r + code[k] * size) >> 8) * W + ((c + code[k + 1] * size) >> 8)
+                p2 = ((r + code[k + 2] * size) >> 8) * W + ((c + code[k + 3] * size) >> 8)
+                idx = 2 * idx + (flat[np.clip(p1, 0, last)] <= flat[np.clip(p2, 0, last)])
+            score += luts[t][idx - n]
+            keep = score > thresholds[t]
+            r, c, score = r[keep], c[keep], score[keep]
+        for ri, ci, si in zip(r, c, score - thresholds[-1]):
+            if si > 0:
+                hits.append([ri / 256.0, ci / 256.0, size, float(si)])
+        nxt = int(size * 1.2)
+        size = nxt if nxt > size else size + 1
+    # merge overlapping detections; a real face collects many strong hits
+    hits.sort(key=lambda h: -h[3])
+    groups = []
+    for h in hits:
+        for g in groups:
+            if abs(h[0] - g[0]) < 0.5 * max(h[2], g[2]) and abs(h[1] - g[1]) < 0.5 * max(h[2], g[2]):
+                g[4] += h[3]
+                break
+        else:
+            groups.append(h + [h[3]])
+    return [(g[1] / W, g[0] / H, g[2] / min(H, W)) for g in groups if g[4] >= min_score]
 
 
 class NasaApod(BasePlugin):
@@ -333,24 +431,66 @@ class NasaApod(BasePlugin):
         interest = ImageChops.add(ImageChops.add(edges, colour), bright)
         return interest.filter(ImageFilter.GaussianBlur(3))
 
+    @staticmethod
+    def _standout(interest, pct):
+        """Interest map minus its background level (the value `pct` percent
+        of pixels are at or below), so only detail that stands out counts."""
+        if not pct:
+            return interest
+        hist = interest.histogram()
+        cut, seen = 0, 0
+        need = sum(hist) * pct / 100.0
+        for level, count in enumerate(hist):
+            seen += count
+            if seen >= need:
+                cut = level
+                break
+        return interest.point(lambda v: max(0, v - cut))
+
     def _focus_crop(self, img, new_w, new_h, target_w, target_h):
         """(left, top) of the crop window, in resized-image pixels, that holds
         the most interest. Only one axis has room to move."""
         interest = self._interest_map(img)
         sw, sh = interest.size
-        px = interest.load()
         vertical = new_h > target_h
+        centred = ((new_w - target_w) // 2, (new_h - target_h) // 2)
+
+        def line_profile(m):
+            px = m.load()
+            if vertical:
+                return [sum(px[x, y] for x in range(sw)) for y in range(sh)]
+            return [sum(px[x, y] for y in range(sh)) for x in range(sw)]
+
+        if SMART_CROP_FACES:
+            try:
+                faces = find_faces(img)
+            except Exception as e:          # numpy or the cascade file missing
+                logger.warning("Face finder unavailable: %s", e)
+                faces = []
+            if faces:
+                lo = min((fy if vertical else fx) - sz / 2 for fx, fy, sz in faces)
+                hi = max((fy if vertical else fx) + sz / 2 for fx, fy, sz in faces)
+                full, win = (new_h, target_h) if vertical else (new_w, target_w)
+                mid = (lo + hi) / 2 * full
+                start = mid - FACE_POSITION * win if vertical else mid - win / 2
+                # all faces in view if they fit, even off the preferred spot
+                start = min(start, lo * full - 0.05 * win)
+                start = max(start, hi * full + 0.05 * win - win)
+                start = int(max(0, min(full - win, start)))
+                logger.info("Smart crop: %d face(s) found, framed at %d%%",
+                            len(faces), round(100 * start / max(1, full - win)))
+                return (centred[0], start) if vertical else (start, centred[1])
+
+        profile = line_profile(interest)
         if vertical:
-            profile = [sum(px[x, y] for x in range(sw)) for y in range(sh)]
             length = max(1, round(sh * target_h / new_h))
             slack_px = new_h - target_h
         else:
-            profile = [sum(px[x, y] for y in range(sh)) for x in range(sw)]
             length = max(1, round(sw * target_w / new_w))
             slack_px = new_w - target_w
         n = len(profile)
         if length >= n:
-            return (new_w - target_w) // 2, (new_h - target_h) // 2
+            return centred
 
         # Weight positions inside the window: the caption band covers the
         # bottom ~12% of the screen, so a subject there counts for less.
@@ -359,26 +499,34 @@ class NasaApod(BasePlugin):
             for i in range(int(length * 0.88), length):
                 weights[i] = 0.4
 
-        def score(off):
-            return sum(profile[off + i] * weights[i] for i in range(length))
+        def score(prof, off):
+            return sum(prof[off + i] * weights[i] for i in range(length))
 
         centre = (n - length) // 2
-        best_off, best = centre, score(centre)
+        best_off, best = centre, score(profile, centre)
         for off in range(0, n - length + 1):
-            sc = score(off)
+            sc = score(profile, off)
             if sc > best:
                 best_off, best = off, sc
-        if best < score(centre) * SMART_CROP_MIN_GAIN:
-            best_off = centre        # not clearly better: keep it centred
+        if best < score(profile, centre) * SMART_CROP_MIN_GAIN:
+            return centred           # not clearly better: keep it centred
+
+        # Option 1: the move must also pay off when only detail that stands
+        # out from the background counts. If the gain came from texture that
+        # covers the whole picture (lunar soil, rock fields), stay centred.
+        if SMART_CROP_BACKGROUND_PCT:
+            standout = line_profile(self._standout(interest, SMART_CROP_BACKGROUND_PCT))
+            if score(standout, best_off) < score(standout, centre) * SMART_CROP_MIN_GAIN:
+                logger.info("Smart crop: kept centred (no subject stands out from the background)")
+                return centred
 
         shift = round(best_off / max(1, n - length) * slack_px)
         shift = max(0, min(slack_px, shift))
-        if best_off != centre:
-            logger.info("Smart crop: shifted %s to %d%% (centre is 50%%)",
-                        "down" if vertical else "right", round(100 * shift / max(1, slack_px)))
+        logger.info("Smart crop: shifted %s to %d%% (centre is 50%%)",
+                    "down" if vertical else "right", round(100 * shift / max(1, slack_px)))
         if vertical:
-            return (new_w - target_w) // 2, shift
-        return shift, (new_h - target_h) // 2
+            return centred[0], shift
+        return shift, centred[1]
 
     def _fit_image_letterbox(self, img, target_w, target_h):
         """Scale to fit entirely inside the display, padding with black."""
