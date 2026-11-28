@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 .env
+nasa_apod/last_shown.json
+nasa_apod/crop_choices.json

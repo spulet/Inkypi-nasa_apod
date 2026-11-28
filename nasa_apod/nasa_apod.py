@@ -1,5 +1,6 @@
 # nasa_apod/nasa_apod.py
 import html
+import json
 import io
 import os
 import struct
@@ -54,6 +55,15 @@ SMART_CROP_FACES = True
 FACE_MIN_SCORE = 20.0    # real faces score well above this; texture scores < 10
 FACE_SCAN_SIZE = 180     # faces are looked for on a copy this many pixels across
 FACE_POSITION = 0.38     # face centre this far down (or across) the screen
+
+# Manual reframe (button B on the Inky Impression): cycles the picture on
+# screen through these crop positions. "auto" is the smart crop. The choice is
+# saved for that APOD date and used every time that picture is shown again
+# (refreshes, video-day fallbacks, random picks).
+REFRAME_ORDER = ["auto", "top", "centre", "bottom"]
+_HERE = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(_HERE, "last_shown.json")       # picture on screen
+CHOICES_FILE = os.path.join(_HERE, "crop_choices.json")   # {"YYYY-MM-DD": "top", ...}
 RANDOM_DAYS_BACK = 365   # "random from the past year"
 
 FONT_CANDIDATES = [
@@ -338,10 +348,18 @@ class NasaApod(BasePlugin):
 
         try:
             candidates = []
+            reframe = False
+            state = self._load_json(STATE_FILE)
+            choices = self._load_json(CHOICES_FILE)
+            # settings["reframe"]: redraw the picture on screen at its next crop
+            # position (button B). Falls back to normal if nothing is saved.
+            if str(settings.get("reframe", "")).lower() in ("true", "1", "yes", "on") and state.get("post"):
+                candidates = [state["post"]]
+                reframe = True
             # settings["random_last_year"]: show a random picture from the past
             # year (used by the Inky Impression's button D). Falls back to the
             # normal behaviour if the archive can't be reached.
-            if str(settings.get("random_last_year", "")).lower() in ("true", "1", "yes", "on"):
+            if not candidates and str(settings.get("random_last_year", "")).lower() in ("true", "1", "yes", "on"):
                 candidates = self._random_past_year_candidates()
                 if not candidates:
                     logger.warning("No random past-year APOD found; showing the latest instead.")
@@ -384,13 +402,28 @@ class NasaApod(BasePlugin):
                     "No static APOD photograph available right now.", width, height)
 
             title = self._get_title(chosen_post)
+            key = str(chosen_post.get("date", ""))[:10]
+            position = choices.get(key, "auto")
+            if reframe:
+                order = REFRAME_ORDER
+                position = order[(order.index(position) + 1) % len(order)] if position in order else "top"
+                if position == "auto":
+                    choices.pop(key, None)
+                else:
+                    choices[key] = position
+                self._save_json(CHOICES_FILE, choices)
+                logger.info("Reframe: %r (%s) now at %s", title, key, position)
+            elif position != "auto":
+                logger.info("Using your saved crop for %s: %s", key, position)
+            keep = ("date", "title", "url", "hdurl", "media_type", "explanation", "alt")
+            self._save_json(STATE_FILE, {"post": {k: chosen_post[k] for k in keep if k in chosen_post}})
 
             # settings["fit_mode"]: "fill" (crop to cover, default) or "fit" (letterbox, no crop)
             fit_mode = settings.get("fit_mode", "fill")
             if fit_mode == "fit":
                 processed_img = self._fit_image_letterbox(raw_img, width, height)
             else:
-                processed_img = self._fit_image(raw_img, width, height)
+                processed_img = self._fit_image(raw_img, width, height, position)
 
             return self._overlay_text(processed_img, title, self._get_date_text(chosen_post),
                                       self._safe_area(settings))
@@ -398,17 +431,45 @@ class NasaApod(BasePlugin):
         except Exception as e:
             raise RuntimeError(f"NASA WordPress REST API processing error: {str(e)}")
 
+    # ---------- remembered picture and crop choices ----------
+    @staticmethod
+    def _load_json(path):
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _save_json(path, data):
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(data, f, indent=1, sort_keys=True)
+            os.replace(tmp, path)
+        except Exception as e:
+            logger.warning("Could not save %s: %s", os.path.basename(path), e)
+
     # ---------- image fitting ----------
-    def _fit_image(self, img, target_w, target_h):
+    def _fit_image(self, img, target_w, target_h, position="auto"):
         """Scale to cover the display, then crop: to the picture's focal point
-        when SMART_CROP is on, else to the centre."""
+        when SMART_CROP is on, else to the centre. position "top", "centre" or
+        "bottom" (left / centre / right for wide pictures) overrides that."""
         img_w, img_h = img.size
         ratio = max(target_w / img_w, target_h / img_h)
         new_w = max(target_w, int(round(img_w * ratio)))
         new_h = max(target_h, int(round(img_h * ratio)))
         left = (new_w - target_w) // 2
         top = (new_h - target_h) // 2
-        if SMART_CROP and (new_w > target_w or new_h > target_h):
+        if position in ("top", "bottom"):
+            if new_h > target_h:
+                top = 0 if position == "top" else new_h - target_h
+            else:
+                left = 0 if position == "top" else new_w - target_w
+        elif position == "centre":
+            pass
+        elif SMART_CROP and (new_w > target_w or new_h > target_h):
             try:
                 left, top = self._focus_crop(img, new_w, new_h, target_w, target_h)
             except Exception as e:
