@@ -3,3 +3,4 @@ __pycache__/
 .env
 nasa_apod/last_shown.json
 nasa_apod/crop_choices.json
+nasa_apod/last_shown_preview.jpg

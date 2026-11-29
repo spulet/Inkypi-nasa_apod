@@ -63,8 +63,13 @@ FACE_POSITION = 0.38     # face centre this far down (or across) the screen
 REFRAME_ORDER = ["auto", "top", "centre", "bottom"]
 _HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(_HERE, "last_shown.json")       # picture on screen
-CHOICES_FILE = os.path.join(_HERE, "crop_choices.json")   # {"YYYY-MM-DD": "top", ...}
-RANDOM_DAYS_BACK = 365   # "random from the past year"
+CHOICES_FILE = os.path.join(_HERE, "crop_choices.json")   # {"YYYY-MM-DD": "top" or 0.42, ...}
+PREVIEW_FILE = "last_shown_preview.jpg"   # picture on screen, for the web crop editor
+# Random pictures (button D) and video-day replacements come from the whole
+# APOD archive, which starts on this date. Set RANDOM_DAYS_BACK to a number of
+# days (e.g. 365) to limit them to the recent past instead.
+ARCHIVE_START = date(1995, 6, 16)
+RANDOM_DAYS_BACK = None
 
 FONT_CANDIDATES = [
     "DejaVuSans-Bold.ttf",
@@ -243,6 +248,10 @@ class NasaApod(BasePlugin):
         if match:
             return f"explanation mentions video ({match.group(0)!r})"
 
+        # Picture missing on NASA's site: the post points at a generic placeholder
+        if "news-thumbnail" in img_url.lower():
+            return "picture missing on NASA's site (placeholder image)"
+
         # Thumbnail-sized asset (dimensions are in the URL query, e.g. ?w=512&h=512)
         try:
             q = parse_qs(urlparse(img_url).query)
@@ -306,17 +315,20 @@ class NasaApod(BasePlugin):
         except (TypeError, ValueError):
             return None
 
-    def _random_past_year_candidates(self):
-        """Static-image posts from a random spot in the past year, shuffled.
+    def _random_candidates(self, attempts=6):
+        """Static-image posts from a random spot in the archive, shuffled.
 
         Asks the feed for a 10-day window around a random date (WordPress
         `after`/`before`). If the feed ignores those, falls back to a random
-        page of older posts. Returns [] if nothing usable is found."""
+        page of older posts. Old windows where every picture is too small or
+        missing are skipped and another date is tried. Returns [] if nothing
+        usable is found."""
         today = date.today()
-        oldest = today - timedelta(days=RANDOM_DAYS_BACK)
+        oldest = today - timedelta(days=RANDOM_DAYS_BACK) if RANDOM_DAYS_BACK else ARCHIVE_START
+        span = max(1, (today - oldest).days)
         in_range = lambda p: (self._post_date(p) is not None and oldest <= self._post_date(p) < today)
-        for _ in range(3):
-            target = today - timedelta(days=random.randint(1, RANDOM_DAYS_BACK))
+        for _ in range(attempts):
+            target = today - timedelta(days=random.randint(1, span))
             try:
                 posts = self._get_posts({"per_page": 10,
                                          "after": f"{target - timedelta(days=10)}T00:00:00",
@@ -327,7 +339,7 @@ class NasaApod(BasePlugin):
             honored = posts and all(self._post_date(p) and self._post_date(p) <= target for p in posts)
             if not honored:
                 # Feed ignored the date range: page back through older posts instead
-                page = random.randint(2, max(2, RANDOM_DAYS_BACK // 10))
+                page = random.randint(2, max(2, span // 10))
                 try:
                     posts = self._get_posts({"per_page": 10, "page": page})
                 except Exception as e:
@@ -339,7 +351,11 @@ class NasaApod(BasePlugin):
                 logger.info("Random APOD: %d candidate(s) from around %s",
                             len(usable), self._get_date_text(usable[0]))
                 return usable
+            logger.info("Random APOD: nothing usable around %s, trying another date", target)
         return []
+
+    # kept for anything still calling the old name
+    _random_past_year_candidates = _random_candidates
 
     # ---------- main entry ----------
     def generate_image(self, settings, device_config, inky_display=None):
@@ -349,6 +365,7 @@ class NasaApod(BasePlugin):
         try:
             candidates = []
             reframe = False
+            self._last_crop = None
             state = self._load_json(STATE_FILE)
             choices = self._load_json(CHOICES_FILE)
             # settings["reframe"]: redraw the picture on screen at its next crop
@@ -356,13 +373,22 @@ class NasaApod(BasePlugin):
             if str(settings.get("reframe", "")).lower() in ("true", "1", "yes", "on") and state.get("post"):
                 candidates = [state["post"]]
                 reframe = True
-            # settings["random_last_year"]: show a random picture from the past
-            # year (used by the Inky Impression's button D). Falls back to the
-            # normal behaviour if the archive can't be reached.
+            # settings["crop_pos"]: a crop chosen in the web page's crop editor for
+            # the picture on screen (crop_date). Applied once per crop_nonce, so
+            # a copy left in saved settings never overrides a later change.
+            web_crop = None
+            if (not candidates and settings.get("crop_pos") not in (None, "")
+                    and state.get("post") and str(settings.get("crop_date", "")) == str(state["post"].get("date", ""))[:10]
+                    and str(settings.get("crop_nonce", "")) != str(choices.get("_nonce", ""))):
+                web_crop = str(settings["crop_pos"])
+                candidates = [state["post"]]
+            # settings["random_last_year"] (name kept for the buttons): show a
+            # random picture from the archive (the Inky Impression's button D).
+            # Falls back to the normal behaviour if the archive can't be reached.
             if not candidates and str(settings.get("random_last_year", "")).lower() in ("true", "1", "yes", "on"):
-                candidates = self._random_past_year_candidates()
+                candidates = self._random_candidates()
                 if not candidates:
-                    logger.warning("No random past-year APOD found; showing the latest instead.")
+                    logger.warning("No random APOD found; showing the latest instead.")
 
             if not candidates:
                 # Request a batch of recent posts so we have previous days to fall back on
@@ -370,14 +396,17 @@ class NasaApod(BasePlugin):
                 if not posts:
                     raise RuntimeError("Invalid data array returned from the NASA WordPress API.")
 
-                # Today's post first; if it isn't usable, fall back to random previous days
+                # Today's post first; if it isn't usable (a video day), show a
+                # random picture from the archive, with recent days as a backup
                 reason = self._static_image_reason(posts[0])
-                if reason:
-                    logger.warning("Latest post %r (%s) skipped: %s",
-                                   self._get_title(posts[0]), self._get_date_text(posts[0]), reason)
                 previous = [p for p in posts[1:] if self._is_static_image(p)]
                 random.shuffle(previous)
-                candidates = previous if reason else [posts[0]] + previous
+                if reason:
+                    logger.warning("Latest post %r (%s) skipped: %s; picking a random APOD instead",
+                                   self._get_title(posts[0]), self._get_date_text(posts[0]), reason)
+                    candidates = self._random_candidates() + previous
+                else:
+                    candidates = [posts[0]] + previous
 
             # Ask NASA's image service for roughly 2x the display size, not the full original
             box = max(1000, 2 * max(width, height))
@@ -413,10 +442,22 @@ class NasaApod(BasePlugin):
                     choices[key] = position
                 self._save_json(CHOICES_FILE, choices)
                 logger.info("Reframe: %r (%s) now at %s", title, key, position)
+            elif web_crop is not None:
+                choices["_nonce"] = str(settings.get("crop_nonce", ""))
+                if web_crop == "auto":
+                    choices.pop(key, None)
+                    position = "auto"
+                else:
+                    try:
+                        position = round(min(1.0, max(0.0, float(web_crop))), 4)
+                    except ValueError:
+                        position = "auto"
+                    if position != "auto":
+                        choices[key] = position
+                self._save_json(CHOICES_FILE, choices)
+                logger.info("Crop set in the web page for %r (%s): %s", title, key, position)
             elif position != "auto":
                 logger.info("Using your saved crop for %s: %s", key, position)
-            keep = ("date", "title", "url", "hdurl", "media_type", "explanation", "alt")
-            self._save_json(STATE_FILE, {"post": {k: chosen_post[k] for k in keep if k in chosen_post}})
 
             # settings["fit_mode"]: "fill" (crop to cover, default) or "fit" (letterbox, no crop)
             fit_mode = settings.get("fit_mode", "fill")
@@ -425,11 +466,71 @@ class NasaApod(BasePlugin):
             else:
                 processed_img = self._fit_image(raw_img, width, height, position)
 
-            return self._overlay_text(processed_img, title, self._get_date_text(chosen_post),
-                                      self._safe_area(settings))
+            final = self._overlay_text(processed_img, title, self._get_date_text(chosen_post),
+                                       self._safe_area(settings))
+
+            keep = ("date", "title", "url", "hdurl", "media_type", "explanation", "alt")
+            state = {"post": {k: chosen_post[k] for k in keep if k in chosen_post},
+                     "position": position, "crop": getattr(self, "_last_crop", None),
+                     "caption": round(getattr(self, "_caption_frac", 0.088), 4),
+                     "safe": self._safe_area(settings), "display": [width, height]}
+            self._save_preview(raw_img)
+            self._save_json(STATE_FILE, state)
+            if web_crop is not None:
+                self._update_playlist_images(final, device_config)
+            return final
 
         except Exception as e:
             raise RuntimeError(f"NASA WordPress REST API processing error: {str(e)}")
+
+    # ---------- web crop editor ----------
+    def generate_settings_template(self):
+        params = super().generate_settings_template()
+        state = self._load_json(STATE_FILE)
+        post = state.get("post")
+        crop = state.get("crop") or {}
+        preview = os.path.join(_HERE, PREVIEW_FILE)
+        if post and crop.get("axis") and os.path.exists(preview):
+            pos = state.get("position", "auto")
+            params["apod_crop"] = {
+                "date": str(post.get("date", ""))[:10],
+                "title": self._get_title(post),
+                "date_text": self._get_date_text(post),
+                "preview": PREVIEW_FILE,
+                "version": int(os.path.getmtime(preview)),
+                "axis": crop["axis"],
+                "view": crop.get("view", 1.0),
+                "pos": crop.get("pos", 0.5),
+                "mode": "auto" if pos == "auto" else ("custom" if isinstance(pos, (int, float)) else pos),
+                "caption": state.get("caption", 0.088),
+            }
+        else:
+            params["apod_crop"] = None
+        return params
+
+    def _save_preview(self, img):
+        try:
+            pic = img.convert("RGB")
+            pic.thumbnail((900, 900))
+            tmp = os.path.join(_HERE, PREVIEW_FILE + ".tmp")
+            pic.save(tmp, "JPEG", quality=85)
+            os.replace(tmp, os.path.join(_HERE, PREVIEW_FILE))
+        except Exception as e:
+            logger.warning("Could not save the crop editor preview: %s", e)
+
+    @staticmethod
+    def _update_playlist_images(image, device_config):
+        """Store the re-cropped picture as the APOD's saved playlist image, so
+        the playlist shows it when it cycles back before the next download."""
+        try:
+            for playlist in device_config.get_playlist_manager().playlists:
+                for inst in playlist.plugins or []:
+                    if inst.plugin_id == "nasa_apod":
+                        path = os.path.join(device_config.plugin_image_dir, inst.get_image_path())
+                        if os.path.exists(path):
+                            image.save(path)
+        except Exception as e:
+            logger.warning("Could not update the playlist's saved picture: %s", e)
 
     # ---------- remembered picture and crop choices ----------
     @staticmethod
@@ -462,7 +563,13 @@ class NasaApod(BasePlugin):
         new_h = max(target_h, int(round(img_h * ratio)))
         left = (new_w - target_w) // 2
         top = (new_h - target_h) // 2
-        if position in ("top", "bottom"):
+        if isinstance(position, (int, float)) and not isinstance(position, bool):
+            # exact spot from the web crop editor: 0 = top/left, 1 = bottom/right
+            if new_h > target_h:
+                top = int(round(position * (new_h - target_h)))
+            else:
+                left = int(round(position * (new_w - target_w)))
+        elif position in ("top", "bottom"):
             if new_h > target_h:
                 top = 0 if position == "top" else new_h - target_h
             else:
@@ -474,6 +581,13 @@ class NasaApod(BasePlugin):
                 left, top = self._focus_crop(img, new_w, new_h, target_w, target_h)
             except Exception as e:
                 logger.warning("Smart crop failed, using centre crop: %s", e)
+        # remembered for the web crop editor: where the screen sits in the picture
+        if new_h > target_h:
+            self._last_crop = {"axis": "y", "view": target_h / new_h, "pos": top / (new_h - target_h)}
+        elif new_w > target_w:
+            self._last_crop = {"axis": "x", "view": target_w / new_w, "pos": left / (new_w - target_w)}
+        else:
+            self._last_crop = {"axis": None, "view": 1.0, "pos": 0.5}
         img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
         return img.crop((left, top, left + target_w, top + target_h))
 
@@ -638,6 +752,7 @@ class NasaApod(BasePlugin):
         pad = max(6, int(w * 0.02))
         font = self._load_font(font_size)
         band_top = h - safe["bottom"] - band_h
+        self._caption_frac = (h - band_top) / h    # for the web crop editor's marker
 
         base = img.convert("RGBA")
         overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))

@@ -1,0 +1,151 @@
+<div class="form-group">
+    <label for="fit_mode" class="form-label">Image Fit Mode:</label>
+    <select id="fit_mode" name="fit_mode" class="form-input">
+        <option value="fill">Fill Screen (Crop to Fit)</option>
+        <option value="fit">Fit Screen (Letterbox Black Bars)</option>
+    </select>
+</div>
+
+<div class="form-group apod-crop">
+    <label class="form-label">Crop for the picture on the frame:</label>
+    {% if apod_crop %}
+    <div class="apod-crop-title">{{ apod_crop.title }} &middot; {{ apod_crop.date_text }}</div>
+    <div class="apod-crop-help">
+        Drag the bright window to choose what the frame shows, then press
+        <b>Use this crop</b>. The striped strip is where the caption goes.
+        Your choice is saved for this picture and used whenever it is shown again.
+    </div>
+    <div id="apodCropStage" class="apod-crop-stage" data-axis="{{ apod_crop.axis }}"
+         data-view="{{ apod_crop.view }}" data-pos="{{ apod_crop.pos }}" data-caption="{{ apod_crop.caption }}">
+        <img id="apodCropImg" src="{{ url_for('plugin.image', plugin_id='nasa_apod', filename=apod_crop.preview) }}?v={{ apod_crop.version }}"
+             alt="Picture on the frame" draggable="false">
+        <div class="apod-shade" id="apodShadeA"></div>
+        <div class="apod-shade" id="apodShadeB"></div>
+        <div class="apod-window" id="apodWindow"><div class="apod-caption"></div></div>
+    </div>
+    <div class="apod-crop-buttons">
+        <button type="button" class="action-button" onclick="apodCropSet(0)" id="apodBtnStart">Top</button>
+        <button type="button" class="action-button" onclick="apodCropSet(0.5)">Centre</button>
+        <button type="button" class="action-button" onclick="apodCropSet(1)" id="apodBtnEnd">Bottom</button>
+    </div>
+    <div class="apod-crop-buttons">
+        <button type="button" class="action-button" onclick="apodCropSend(false)">Use this crop</button>
+        <button type="button" class="action-button" onclick="apodCropSend(true)">Back to automatic</button>
+    </div>
+    <div id="apodCropStatus" class="apod-crop-status">
+        Now: {% if apod_crop.mode == 'auto' %}automatic crop{% elif apod_crop.mode == 'custom' %}your custom crop{% else %}{{ apod_crop.mode }}{% endif %}
+    </div>
+    <input type="hidden" id="apodCropDate" value="{{ apod_crop.date }}">
+    {% else %}
+    <div class="apod-crop-help">
+        Nothing to crop yet: show a NASA picture on the frame first, or the
+        picture on the frame already fits the screen exactly.
+    </div>
+    {% endif %}
+</div>
+
+<style>
+    .apod-crop-title { font-weight: 600; margin: 4px 0; }
+    .apod-crop-help { font-size: 0.9em; opacity: 0.8; margin-bottom: 8px; }
+    .apod-crop-stage { position: relative; display: inline-block; max-width: 100%; user-select: none;
+                       touch-action: none; line-height: 0; }
+    .apod-crop-stage img { max-width: 100%; max-height: 70vh; display: block; }
+    .apod-shade { position: absolute; background: rgba(0, 0, 0, 0.6); pointer-events: none; }
+    .apod-window { position: absolute; box-sizing: border-box; border: 3px solid #ffd21f;
+                   box-shadow: 0 0 0 1px #000; cursor: grab; }
+    .apod-window.dragging { cursor: grabbing; }
+    .apod-caption { position: absolute; left: 0; right: 0; bottom: 0; height: 8.8%;
+                    background: repeating-linear-gradient(45deg, rgba(0,0,0,.45) 0 6px, rgba(255,255,255,.18) 6px 12px); }
+    .apod-crop-buttons { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+    .apod-crop-buttons .action-button { flex: 1; min-width: 90px; }
+    .apod-crop-status { margin-top: 8px; font-size: 0.95em; }
+</style>
+
+<script>
+(function () {
+    const stage = document.getElementById("apodCropStage");
+    if (!stage) return;
+    const img = document.getElementById("apodCropImg");
+    const win = document.getElementById("apodWindow");
+    const shadeA = document.getElementById("apodShadeA");
+    const shadeB = document.getElementById("apodShadeB");
+    const axis = stage.dataset.axis;            // "y": slides up/down, "x": left/right
+    const view = parseFloat(stage.dataset.view); // window size as a share of the picture
+    let pos = parseFloat(stage.dataset.pos);     // 0 = top/left, 1 = bottom/right
+
+    // caption marker: the real height of the frame's title bar
+    const cap = win.querySelector(".apod-caption");
+    if (cap && stage.dataset.caption) cap.style.height = (parseFloat(stage.dataset.caption) * 100) + "%";
+
+    if (axis === "x") {
+        document.getElementById("apodBtnStart").textContent = "Left";
+        document.getElementById("apodBtnEnd").textContent = "Right";
+    }
+
+    function draw() {
+        const w = img.clientWidth, h = img.clientHeight;
+        if (!w || !h) return;
+        if (axis === "y") {
+            const wh = h * view, top = pos * (h - wh);
+            Object.assign(win.style, {left: "0px", width: w + "px", top: top + "px", height: wh + "px"});
+            Object.assign(shadeA.style, {left: "0px", width: w + "px", top: "0px", height: top + "px"});
+            Object.assign(shadeB.style, {left: "0px", width: w + "px", top: (top + wh) + "px", height: (h - top - wh) + "px"});
+        } else {
+            const ww = w * view, left = pos * (w - ww);
+            Object.assign(win.style, {top: "0px", height: h + "px", left: left + "px", width: ww + "px"});
+            Object.assign(shadeA.style, {top: "0px", height: h + "px", left: "0px", width: left + "px"});
+            Object.assign(shadeB.style, {top: "0px", height: h + "px", left: (left + ww) + "px", width: (w - left - ww) + "px"});
+        }
+    }
+
+    let drag = null;
+    win.addEventListener("pointerdown", (e) => {
+        drag = {start: axis === "y" ? e.clientY : e.clientX, pos: pos};
+        win.classList.add("dragging");
+        win.setPointerCapture(e.pointerId);
+        e.preventDefault();
+    });
+    win.addEventListener("pointermove", (e) => {
+        if (!drag) return;
+        const span = axis === "y" ? img.clientHeight * (1 - view) : img.clientWidth * (1 - view);
+        if (span <= 0) return;
+        const moved = (axis === "y" ? e.clientY : e.clientX) - drag.start;
+        pos = Math.min(1, Math.max(0, drag.pos + moved / span));
+        draw();
+    });
+    const stop = () => { drag = null; win.classList.remove("dragging"); };
+    win.addEventListener("pointerup", stop);
+    win.addEventListener("pointercancel", stop);
+
+    window.apodCropSet = function (p) { pos = p; draw(); };
+
+    window.apodCropSend = async function (automatic) {
+        const status = document.getElementById("apodCropStatus");
+        const form = new FormData();
+        // keep this instance's own settings (margins etc.) if editing one
+        try {
+            if (typeof pluginSettings === "object" && pluginSettings) {
+                for (const [k, v] of Object.entries(pluginSettings)) {
+                    if (typeof v !== "object") form.append(k, v);
+                }
+            }
+        } catch (e) {}
+        form.set("plugin_id", "nasa_apod");
+        form.set("crop_date", document.getElementById("apodCropDate").value);
+        form.set("crop_pos", automatic ? "auto" : pos.toFixed(4));
+        form.set("crop_nonce", String(Date.now()));
+        status.textContent = "Updating the frame... this takes a minute or two on the Pi Zero.";
+        try {
+            const r = await fetch('{{ url_for("plugin.update_now") }}', {method: "POST", body: form});
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok || data.error) throw new Error(data.error || r.statusText);
+            status.textContent = automatic ? "Done: back to the automatic crop." : "Done: the frame now shows your crop.";
+        } catch (e) {
+            status.textContent = "Couldn't update the frame: " + e.message;
+        }
+    };
+
+    if (img.complete) draw(); else img.addEventListener("load", draw);
+    window.addEventListener("resize", draw);
+})();
+</script>
