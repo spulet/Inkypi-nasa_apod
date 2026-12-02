@@ -217,6 +217,45 @@ class NasaApod(BasePlugin):
         title = re.sub(r"<[^>]+>", "", title)
         return " ".join(title.split()) or "NASA APOD"
 
+    _STOP = {"the", "and", "with", "from", "over", "into", "that", "this", "after", "before", "near"}
+
+    def _title_matches_link(self, post):
+        """False when the feed's title shares no words with the post's web
+        address (NASA's feed occasionally carries a stale title)."""
+        slug = str(post.get("url", "")).rstrip("/").split("/")[-1].lower()
+        if not slug.startswith("apod-"):
+            return True                       # nothing to compare against
+        words = [w for w in re.split(r"[^a-z0-9]+", self._get_title(post).lower())
+                 if len(w) > 3 and w not in self._STOP]
+        return not words or any(w in slug for w in words)
+
+    def _fix_title(self, post):
+        """Replace a stale feed title with the article page's real title
+        (falls back to one built from the web address). Changes post in place."""
+        if self._title_matches_link(post):
+            return
+        wrong = self._get_title(post)
+        url = str(post.get("url", ""))
+        fixed = None
+        try:
+            resp = requests.get(url, timeout=20, headers={"User-Agent": "InkyPi-nasa_apod"})
+            resp.raise_for_status()
+            m = re.search(r"<h1[^>]*>(.*?)</h1>", resp.text, re.S | re.I)
+            if m:
+                fixed = " ".join(html.unescape(re.sub(r"<[^>]+>", "", m.group(1))).split())
+        except Exception as e:
+            logger.warning("Could not read the article page for the title: %s", e)
+        if not fixed:
+            # apod-2026-december-1-asteroids-didymos-and-dimorphos-after-impact
+            slug = url.rstrip("/").split("/")[-1]
+            rest = re.sub(r"^apod-\d{4}-[a-z]+-\d{1,2}-", "", slug)
+            small = {"a", "an", "and", "the", "of", "in", "on", "at", "to", "for", "over", "with", "from"}
+            parts = rest.split("-")
+            fixed = " ".join(w if (i and w in small) else w.capitalize() for i, w in enumerate(parts))
+        if fixed:
+            logger.warning("NASA's feed title %r doesn't match this post; using %r", wrong, fixed)
+            post["title"] = fixed
+
     def _get_date_text(self, post):
         """Format the post date (YYYY-MM-DD) as e.g. 'Oct 15, 2026'."""
         raw = post.get("date")
@@ -430,6 +469,7 @@ class NasaApod(BasePlugin):
                 return self._create_error_fallback(
                     "No static APOD photograph available right now.", width, height)
 
+            self._fix_title(chosen_post)
             title = self._get_title(chosen_post)
             key = str(chosen_post.get("date", ""))[:10]
             position = choices.get(key, "auto")
